@@ -1,0 +1,17 @@
+{
+    "storage_providers": {
+        "cloudinary": {
+            "enabled": true,
+            "cloud_name": "jvbfj3ig",
+            "api_key": "678678667293433",
+            "api_secret": "yFRy2lRnBqtYHusUYkpRS5IPRmY",
+            "secure": true
+        },
+        "imagekit": {
+            "enabled": true,
+            "public_key": "public_u9bw4B+4POfM4hj9zI5pOupnDBI=",
+            "private_key": "private_4eMcS0AjWdpZOScL8gL4Y5F+AGI=",
+            "url_endpoint": "https://ik.imagekit.io/ppob"
+        }
+    }
+}
