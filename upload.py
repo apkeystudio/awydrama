@@ -258,22 +258,18 @@ def process(folder, dry=False):
         if dry:
             print(f"  [dry] Ep {n}: upload {os.path.basename(path)}")
             continue
-        if not e_st.get("video_url"):
-            print(f"  Ep {n}: upload ke Cloudinary...")
-            try:
+        try:
+            if not e_st.get("video_url"):
+                print(f"  Ep {n}: upload ke Cloudinary...")
                 e_st["video_url"] = retry(lambda: cloudinary_upload_video(
                     path, f"ep-{n:03d}", f"drama/{slug}"))
-            except NonRetryableError as e:
-                print(f"  Ep {n}: SKIP (tidak bisa diupload) -> {e}")
-                continue
-            st["episodes"][key] = e_st
-            save_json(state_path, st)
-        try:
+                st["episodes"][key] = e_st
+                save_json(state_path, st)
             kx_req("POST", "/drama/episode", json={
                 "uuid_short_drama": st["drama_uuid"], "episode": n,
                 "type": "mp4", "url": e_st["video_url"]})
         except Exception as e:
-            print(f"  Ep {n}: SKIP (gagal post ke KlipX) -> {e}")
+            print(f"  Ep {n}: SKIP (gagal upload/post) -> {e}")
             continue
         e_st["posted"] = True
         st["episodes"][key] = e_st
@@ -287,6 +283,7 @@ def main():
     p.add_argument("--drama", help="ID drama (sesuai nama folder [id]), pisahkan koma")
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
+    print("[upload.py] mode SKIP aktif: episode gagal/terlalu besar akan dilewati dan proses lanjut")
 
     if not a.dry_run:
         bad = [k for k, v in {**CLD, **IK}.items() if isinstance(v, str) and "YOUR_" in v]
