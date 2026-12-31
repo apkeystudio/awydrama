@@ -59,6 +59,230 @@ def now_iso():
     return datetime.now().isoformat(timespec="seconds")
 
 
+# ===================== tampilan CLI =====================
+
+def _enable_ansi():
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+class Dashboard:
+    """Tampilan progres per drama + tabel drama yang sudah selesai."""
+    STAGES = [
+        ("download", "download"),
+        ("compress", "compress"),
+        ("upload", "upload"),
+        ("klipx", "upload klipx"),
+    ]
+
+    def __init__(self, enabled=True):
+        self.tty = bool(enabled and sys.stdout.isatty())
+        if self.tty:
+            _enable_ansi()
+        self.drama = None
+        self.total = 0
+        self.stages = {}
+        self.rows = []
+        self.row_ids = set()
+        self.message = None
+        self.last_lines = 0
+
+    # ---------- API state ----------
+    def load_completed_from_state(self, dramas):
+        for did, ds in (dramas or {}).items():
+            total = int(ds.get("totalEpisodes") or 0)
+            eps = ds.get("episodes") or {}
+            posted = sum(1 for e in eps.values() if e.get("posted"))
+            if total > 0 and (ds.get("completed") or posted >= total):
+                self.add_completed_row(str(did), ds.get("title") or str(did), total, total)
+        self.render()
+
+    def start_drama(self, drama_id, title, total, initial=None):
+        self.drama = {"id": str(drama_id), "title": title}
+        self.total = max(0, int(total))
+        self.stages = {}
+        initial = initial or {}
+        for key, _label in self.STAGES:
+            done = int(initial.get(key, 0) or 0)
+            self.stages[key] = {
+                "done": max(0, min(done, self.total)),
+                "current": 0,
+            }
+        self.message = None
+        self.render()
+
+    def stage_start(self, key, index):
+        if not self.drama or key not in self.stages:
+            return
+        self.stages[key]["current"] = max(1, int(index))
+        self.render()
+
+    def stage_done(self, key):
+        if not self.drama or key not in self.stages:
+            return
+        st = self.stages[key]
+        if st["done"] < self.total:
+            st["done"] += 1
+        self.render()
+
+    def log(self, msg):
+        msg = " ".join(str(msg).split())
+        if not msg:
+            return
+        if not self.tty:
+            print(msg)
+            return
+        self.message = msg
+        self.render()
+
+    def add_completed_row(self, drama_id, title, total, done):
+        self._add_row(drama_id, title, {
+            key: (done, total, "Selesai") for key, _label in self.STAGES
+        }, "Selesai")
+
+    def finish_drama(self, drama_id, title, status="Selesai"):
+        total = self.total
+        if self.drama and self.drama["id"] == str(drama_id):
+            if status == "Selesai":
+                counts = {key: (total, total, "Selesai") for key, _label in self.STAGES}
+            else:
+                counts = {}
+                for key, _label in self.STAGES:
+                    done = self.stages.get(key, {}).get("done", 0)
+                    counts[key] = (done, total,
+                                   "Selesai" if total and done >= total else "Proses")
+        else:
+            counts = {key: (0, total, "Proses") for key, _label in self.STAGES}
+        self._add_row(drama_id, title, counts, status)
+        self.drama = None
+        self.total = 0
+        self.stages = {}
+        self.message = None
+        self.render()
+
+    def abort_current(self, drama_id, title, error):
+        if not self.tty:
+            print(f"GAGAL {title}: {error}")
+            return
+        if self.drama and self.drama["id"] == str(drama_id):
+            self.message = str(error)
+            self.finish_drama(drama_id, title, status="Gagal")
+        else:
+            counts = {key: (0, 0, "-") for key, _label in self.STAGES}
+            self._add_row(drama_id, title, counts, "Gagal")
+            self.message = str(error)
+            self.render()
+
+    def _add_row(self, drama_id, title, counts, status):
+        did = str(drama_id)
+        row = {"id": did, "title": title, "counts": counts, "status": status}
+        if did in self.row_ids:
+            for i, old in enumerate(self.rows):
+                if old["id"] == did:
+                    self.rows[i] = row
+                    break
+        else:
+            self.rows.append(row)
+            self.row_ids.add(did)
+
+    # ---------- render ----------
+    def _table_lines(self):
+        headers = ["No", "Judul", "Download", "Compress", "Upload", "KlipX", "Status"]
+        body = []
+        for i, row in enumerate(self.rows, 1):
+            title = row["title"]
+            if len(title) > 42:
+                title = title[:39] + "..."
+            vals = [str(i), title]
+            for key, _label in self.STAGES:
+                done, total, status = row["counts"].get(key, (0, 0, "-"))
+                vals.append(f"{done}/{total} {status}")
+            vals.append(row["status"])
+            body.append(vals)
+        widths = [len(h) for h in headers]
+        for vals in body:
+            for i, v in enumerate(vals):
+                widths[i] = max(widths[i], len(v))
+        border = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+
+        def fmt(vals):
+            return "|" + "|".join(f" {str(v).ljust(widths[i])} " for i, v in enumerate(vals)) + "|"
+
+        lines = [border, fmt(headers), border]
+        if body:
+            lines.extend(fmt(v) for v in body)
+        else:
+            lines.append(fmt(["", "(belum ada drama selesai)"] + [""] * (len(headers) - 2)))
+        lines.append(border)
+        return lines
+
+    def render(self):
+        if not self.tty:
+            return
+        lines = []
+        if self.drama:
+            title = self.drama["title"]
+            lines.append(f"Nama : {title}")
+            for key, label in self.STAGES:
+                st = self.stages.get(key, {"done": 0, "current": 0})
+                done = st["done"]
+                status = "Selesai" if self.total and done >= self.total else "Proses"
+                if status == "Selesai":
+                    shown = self.total
+                else:
+                    shown = max(done, st.get("current", 0))
+                lines.append(f"{label:<12} [{title}] {shown}/{self.total} ({status})")
+            if self.message:
+                lines.append(f"Info         {self.message}")
+        elif self.message:
+            lines.append(f"Info         {self.message}")
+        lines.append("")
+        lines.extend(self._table_lines())
+
+        out = []
+        if self.last_lines:
+            out.append(f"\x1b[{self.last_lines}A")
+        height = max(len(lines), self.last_lines)
+        for i in range(height):
+            line = lines[i] if i < len(lines) else ""
+            out.append("\x1b[2K" + line + "\r\n")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        self.last_lines = height
+
+    def finalize(self):
+        if self.tty:
+            self.drama = None
+            self.message = None
+            self.stages = {}
+            self.render()
+        else:
+            print("\n=== TABEL DRAMA SELESAI ===")
+            for line in self._table_lines():
+                print(line)
+
+
+UI = None
+
+
+def ui_log(msg):
+    if UI is not None:
+        UI.log(msg)
+    else:
+        print(msg)
+
+
 # ===================== util umum =====================
 
 def api(path, params=None, method="GET", json_body=None, retries=4):
@@ -75,13 +299,13 @@ def api(path, params=None, method="GET", json_body=None, retries=4):
             if i == retries - 1 or (400 <= code < 500 and code != 429):
                 raise
             wait = 2 * (i + 1)
-            print(f"  ! retry API {path} ({i + 1}/{retries - 1}): {e}")
+            ui_log(f"retry API {path} ({i + 1}/{retries - 1}): {e}")
             time.sleep(wait)
         except Exception as e:
             if i == retries - 1:
                 raise
             wait = 2 * (i + 1)
-            print(f"  ! retry API {path} ({i + 1}/{retries - 1}): {e}")
+            ui_log(f"retry API {path} ({i + 1}/{retries - 1}): {e}")
             time.sleep(wait)
 
 
@@ -134,7 +358,7 @@ def remove_file(path):
             os.remove(path)
             return True
     except OSError as e:
-        print(f"    ! gagal hapus {path}: {e}")
+        ui_log(f"gagal hapus {path}: {e}")
     return False
 
 
@@ -153,23 +377,11 @@ def download_once(url, path, chunk=1 << 20):
                     continue
                 f.write(b)
                 done += len(b)
-                if total:
-                    pct = done * 100 // total
-                    if pct != last:
-                        last = pct
-                        mb_done = done / MB
-                        mb_tot = total / MB
-                        sys.stdout.write(
-                            f"\r    -> {os.path.basename(path)} {pct}% ({mb_done:.1f}/{mb_tot:.1f} MB)"
-                        )
-                        sys.stdout.flush()
         if done == 0:
             raise IOError("File kosong (0 bytes)")
         if total and done != total:
             raise IOError(f"Download terputus ({done}/{total} bytes)")
     os.replace(tmp, path)
-    if total:
-        print()
     return True
 
 
@@ -179,7 +391,6 @@ def download(url_or_getter, path, retries=5):
     (agar URL video yang expired otomatis di-refresh saat retry).
     """
     if os.path.exists(path) and os.path.getsize(path) > 0:
-        print(f"    = sudah ada: {os.path.basename(path)} ({os.path.getsize(path) / MB:.1f} MB)")
         return True
     tmp = path + ".part"
     for i in range(retries):
@@ -189,7 +400,7 @@ def download(url_or_getter, path, retries=5):
                 raise RuntimeError("URL kosong")
             return download_once(url, path)
         except Exception as e:
-            print(f"\n    ! gagal download {os.path.basename(path)} (percobaan {i + 1}/{retries}): {e}")
+            ui_log(f"gagal download {os.path.basename(path)} ({i + 1}/{retries}): {e}")
             if os.path.exists(tmp):
                 try:
                     os.remove(tmp)
@@ -368,31 +579,16 @@ def run_ffmpeg(cmd, duration, label):
         errors="replace", bufsize=1,
     )
     errs = []
-    last_pct = -1
     skip_prefix = ("frame=", "fps=", "stream_", "bitrate=", "total_size=",
                    "out_time=", "dup_frames=", "drop_frames=", "speed=",
                    "progress=")
     try:
         for raw in proc.stdout:
             line = raw.strip()
-            if line.startswith("out_time_us="):
-                try:
-                    us = int(line.split("=", 1)[1])
-                except ValueError:
-                    continue
-                pct = min(100, max(0, int(us * 100 // (duration * 1_000_000))))
-                if pct == 100 or pct - last_pct >= 2:
-                    if pct != last_pct:
-                        last_pct = pct
-                        sys.stdout.write(f"\r    {label}: {pct:3d}%")
-                        sys.stdout.flush()
-            elif line and not line.startswith(skip_prefix):
+            if line and not line.startswith(skip_prefix):
                 errs.append(line)
     finally:
         proc.wait()
-    if last_pct >= 0:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
     if proc.returncode != 0:
         detail = " | ".join(errs[-5:])[:500]
         raise RuntimeError(f"ffmpeg gagal (exit {proc.returncode}): {detail}")
@@ -424,12 +620,6 @@ def compress_one(path, target_bytes):
     """Kompres satu file di tempat. Return (ukuran_awal, ukuran_akhir)."""
     size = os.path.getsize(path)
     info = probe(path)
-    v_kbps, vf, (nw, nh) = plan(info, target_bytes)
-    print(f"    ukuran : {fmt_mb(size)} -> target <= {fmt_mb(target_bytes)}")
-    print(f"    video  : {info['duration']:.1f}s, {info['width']}x{info['height']}, "
-          f"{info['fps']:.2f} fps, audio={'ya' if info['has_audio'] else 'tidak'}")
-    print(f"    rencana: H.264 2-pass ~{int(v_kbps)} kbps, output {nw}x{nh}")
-
     tmp_out = path + ".compressing.mp4"
     passlog_dir = tempfile.mkdtemp(prefix="compress_")
     passlog = os.path.join(passlog_dir, "ffpass")
@@ -439,9 +629,6 @@ def compress_one(path, target_bytes):
         attempt_target = target_bytes
         for attempt in range(1, 4):
             kbps, vf, dims = plan(info, attempt_target)
-            if attempt > 1:
-                print(f"    percobaan {attempt}: target {fmt_mb(attempt_target)}, "
-                      f"~{int(kbps)} kbps, {dims[0]}x{dims[1]}")
             encode_two_pass(path, tmp_out, info, kbps, vf, passlog)
             out_size = os.path.getsize(tmp_out)
             if out_size <= target_bytes:
@@ -465,9 +652,6 @@ def compress_one(path, target_bytes):
                 f"{info['duration']:.1f}s)")
 
         os.replace(tmp_out, path)
-        elapsed = time.time() - start
-        saved = (1 - out_size / size) * 100
-        print(f"    hasil  : {fmt_mb(out_size)} (-{saved:.1f}%) dalam {elapsed:.0f}s -> OK")
         return size, out_size
     finally:
         shutil.rmtree(passlog_dir, ignore_errors=True)
@@ -494,7 +678,7 @@ def retry(fn, tries=3, wait=3):
         except Exception as e:
             if i == tries - 1:
                 raise
-            print(f"    ! retry ({e})")
+            ui_log(f"retry ({e})")
             time.sleep(wait)
 
 
@@ -638,7 +822,7 @@ def ensure_categories(tags):
         if slug not in _categories:
             kx_req("POST", "/drama/category", json={"name": name, "slug": slug, "is_menu": 0})
             _categories.add(slug)
-            print(f"  + kategori baru: {name}")
+            ui_log(f"kategori baru: {name}")
         slugs.append(slug)
     return slugs
 
@@ -704,7 +888,7 @@ def write_legacy_state_files(folder, ds, result):
             "episodes": ds.get("episodes", {}),
         })
     except OSError as e:
-        print(f"  ! gagal tulis metadata lokal: {e}")
+        ui_log(f"gagal tulis metadata lokal: {e}")
 
 
 def update_all_dramas_index(drama_result):
@@ -759,11 +943,8 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
     drama = merge_drama_meta(catalog_meta, detail_drama, drama_id)
 
     title = drama["name"] or str(drama_id)
-    prefix = f"[{index_label}] " if index_label else ""
-    print(f"\n=== {prefix}{title} ({drama_id}) ===")
     if not drama["name"] or not drama["description"] or not drama["coverUrl"]:
-        print(f"  ! Peringatan metadata belum lengkap: title={bool(drama['name'])}, "
-              f"desc={bool(drama['description'])}, cover={bool(drama['coverUrl'])}")
+        ui_log(f"metadata belum lengkap untuk {title} ({drama_id})")
 
     folder = os.path.join(OUT_DIR, safe_name(f"{title} [{drama_id}]"))
     os.makedirs(folder, exist_ok=True)
@@ -773,6 +954,8 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
     eps = sorted(api(f"/dramas/{drama_id}/episodes"), key=lambda x: x["episodeNumber"])
     total_eps = drama["totalEpisodes"] or len(eps)
     wanted = parse_range(a.episodes, max(total_eps, len(eps)))
+    wanted_eps = [ep for ep in eps if ep["episodeNumber"] in wanted]
+    total_ui = len(wanted_eps)
 
     ds = get_drama_state(drama_id, folder)
     ds.update({
@@ -797,21 +980,45 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
     }
 
     # Cek apakah semua episode yang diminta sudah posted (anti-download ulang)
-    pending_eps = [ep for ep in eps
-                   if ep["episodeNumber"] in wanted
-                   and not ds["episodes"].get(str(ep["episodeNumber"]), {}).get("posted")]
+    pending_eps = [ep for ep in wanted_eps
+                   if not ds["episodes"].get(str(ep["episodeNumber"]), {}).get("posted")]
     need_drama_create = not a.no_upload and not ds.get("drama_uuid")
     need_cover_upload = not a.no_upload and not ds.get("cover_url")
 
     if not pending_eps and not need_drama_create and not need_cover_upload:
-        if a.no_upload:
-            print("  = semua episode sudah diupload sebelumnya, skip (--no-upload aktif)")
-        else:
-            print("  = semua episode sudah diupload sebelumnya, skip")
+        # Sudah selesai: langsung masuk tabel, tanpa transisi/progres.
         result_info["coverFile"] = ds.get("cover_file")
         update_all_dramas_index(build_result(result_info, ds))
+        if UI is not None:
+            UI.add_completed_row(drama_id, title, total_ui, total_ui)
+            UI.render()
         save_state()
         return result_info
+
+    # Mulai blok progres untuk drama yang sedang diproses.
+    if UI is not None:
+        def _eps_done(field):
+            count = 0
+            for ep in wanted_eps:
+                e = ds["episodes"].get(str(ep["episodeNumber"]), {})
+                if e.get("posted") or e.get(field):
+                    count += 1
+            return count
+
+        initial = {
+            "download": _eps_done("downloaded"),
+            "compress": _eps_done("compressed"),
+            "upload": _eps_done("video_url"),
+            "klipx": sum(1 for ep in wanted_eps
+                         if ds["episodes"].get(str(ep["episodeNumber"]), {}).get("posted")),
+        }
+        if a.no_upload or a.no_video:
+            initial["upload"] = total_ui
+            initial["klipx"] = total_ui
+        if a.no_video:
+            initial["download"] = total_ui
+            initial["compress"] = total_ui
+        UI.start_drama(drama_id, title, total_ui, initial)
 
     # ---------- 1. Cover ----------
     cover_local = None
@@ -846,20 +1053,17 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
         if not ds.get("cover_url"):
             src = cover_local or drama["coverUrl"]
             if not src:
-                print("  ! tidak ada cover")
+                ui_log("tidak ada cover")
             else:
                 if cover_local:
                     ext = os.path.splitext(cover_local)[1] or ".jpg"
-                    print(f"  upload cover ke ImageKit...")
                     ds["cover_url"] = retry(lambda: imagekit_upload(
                         cover_local, f"{asset_key}{ext}", "/drama/covers"))
                 else:
-                    print(f"  upload cover ke ImageKit (URL)...")
                     ds["cover_url"] = retry(lambda: imagekit_upload(
                         src, f"{asset_key}.jpg", "/drama/covers"))
                 ds["cover_uploaded_at"] = now_iso()
                 save_state()
-                print(f"  cover -> {ds['cover_url']}")
         if not a.keep_files and cover_local and ds.get("cover_url"):
             remove_file(cover_local)
             ds["cover_deleted"] = True
@@ -875,7 +1079,6 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
             "category_slugs": ensure_categories(drama.get("tags")),
             "total_view": 0,
         }
-        print("  membuat drama di KlipX...")
         js = kx_req("POST", "/drama/", json=body)
         drama_uuid = find_uuid(js)
         if not drama_uuid:
@@ -883,14 +1086,11 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
         ds["drama_uuid"] = drama_uuid
         ds["drama_created_at"] = now_iso()
         save_state()
-        print(f"  drama dibuat, uuid={drama_uuid}")
 
     # ---------- 3. Episode: download -> kompres -> upload -> hapus ----------
     ok_count = 0
-    for ep in eps:
+    for idx, ep in enumerate(wanted_eps, 1):
         n = ep["episodeNumber"]
-        if n not in wanted:
-            continue
         key = str(n)
         est = ds["episodes"].setdefault(key, {"episode": n})
         est.update({
@@ -910,7 +1110,6 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
                 mp4_path = cand
 
         if est.get("posted"):
-            print(f"  Ep {n:03d}/{total_eps:03d}: = sudah diupload (posted), skip")
             if not a.keep_files and os.path.exists(mp4_path):
                 remove_file(mp4_path)
                 est["deleted"] = True
@@ -920,14 +1119,16 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
             continue
 
         if a.no_video:
-            print(f"  Ep {n:03d}/{total_eps:03d}: metadata OK (--no-video)")
             save_state()
             ok_count += 1
             continue
 
         already_downloaded = os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0
+        download_was_done = bool(est.get("downloaded"))
 
         if not already_downloaded:
+            if UI is not None:
+                UI.stage_start("download", idx)
             if ep.get("locked"):
                 try:
                     api(f"/dramas/{drama_id}/episodes/{n}/unlock", method="POST")
@@ -950,7 +1151,7 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
             try:
                 video_url = fetch_playback_url()
             except Exception as e:
-                print(f"  Ep {n:03d}/{total_eps:03d}: ! gagal ambil playback ({e})")
+                ui_log(f"gagal ambil playback EP{n:03d}: {e}")
                 save_state()
                 continue
 
@@ -959,7 +1160,6 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
                     return est["source_video_url"]
                 return fetch_playback_url()
 
-            print(f"  Ep {n:03d}/{total_eps:03d}: download MP4...")
             mp4_path = default_mp4
             ok = download(url_for_attempt, mp4_path)
             if not ok:
@@ -972,9 +1172,9 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
                 "size": os.path.getsize(mp4_path),
             })
             save_state()
+            if not download_was_done and UI is not None:
+                UI.stage_done("download")
         else:
-            print(f"  Ep {n:03d}/{total_eps:03d}: = sudah ada di disk "
-                  f"({os.path.getsize(mp4_path) / MB:.1f} MB)")
             if not est.get("downloaded"):
                 est.update({
                     "downloaded": True,
@@ -983,14 +1183,23 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
                     "size": os.path.getsize(mp4_path),
                 })
                 save_state()
+            if not download_was_done and UI is not None:
+                UI.stage_done("download")
 
         # ---------- kompres otomatis ----------
         size_before = os.path.getsize(mp4_path)
-        if not a.no_compress and size_before > a.min_bytes:
-            if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-                print("  ! ffmpeg/ffprobe tidak ada di PATH, kompres dilewati")
+        compress_was_done = bool(est.get("compressed"))
+        if not compress_was_done:
+            if a.no_compress or size_before <= a.min_bytes:
+                if UI is not None:
+                    UI.stage_done("compress")
+            elif not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+                ui_log("ffmpeg/ffprobe tidak ada di PATH, kompres dilewati")
+                if UI is not None:
+                    UI.stage_done("compress")
             else:
-                print(f"  Ep {n:03d}: kompres {fmt_mb(size_before)} -> <= {a.target_mb:g} MB...")
+                if UI is not None:
+                    UI.stage_start("compress", idx)
                 try:
                     s_before, s_after = compress_one(mp4_path, a.target_bytes)
                     est.update({
@@ -1002,26 +1211,38 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
                     })
                     save_state()
                 except Exception as e:
-                    print(f"  ! kompres gagal: {e}")
+                    ui_log(f"kompres gagal EP{n:03d}: {e}")
                     est["compress_error"] = str(e)
                     save_state()
+                finally:
+                    if UI is not None:
+                        UI.stage_done("compress")
 
         if a.no_upload:
             ok_count += 1
             continue
 
         # ---------- upload Cloudinary ----------
-        try:
-            if not est.get("video_url"):
-                print(f"  Ep {n:03d}: upload ke Cloudinary...")
+        upload_was_done = bool(est.get("video_url"))
+        if not upload_was_done:
+            if UI is not None:
+                UI.stage_start("upload", idx)
+            try:
                 est["video_url"] = retry(lambda: cloudinary_upload_video(
                     mp4_path, f"ep-{n:03d}", f"drama/{asset_key}"))
                 est["uploaded_at"] = now_iso()
                 save_state()
-            else:
-                print(f"  Ep {n:03d}: = sudah ada video_url, skip Cloudinary")
+            except Exception as e:
+                ui_log(f"upload Cloudinary gagal EP{n:03d}: {e}")
+                save_state()
+                continue
+            if UI is not None:
+                UI.stage_done("upload")
 
-            # ---------- post ke KlipX ----------
+        # ---------- post ke KlipX ----------
+        if UI is not None:
+            UI.stage_start("klipx", idx)
+        try:
             if not ds.get("drama_uuid"):
                 raise RuntimeError("drama_uuid belum ada")
             kx_req("POST", "/drama/episode", json={
@@ -1031,14 +1252,15 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
                 "url": est["video_url"],
             })
         except Exception as e:
-            print(f"  Ep {n:03d}: SKIP (gagal upload/post) -> {e}")
+            ui_log(f"upload KlipX gagal EP{n:03d}: {e}")
             save_state()
             continue
 
         est["posted"] = True
         est["posted_at"] = now_iso()
         save_state()
-        print(f"  Ep {n:03d}: OK -> {est['video_url']}")
+        if UI is not None:
+            UI.stage_done("klipx")
         ok_count += 1
 
         # ---------- hapus file lokal setelah selesai diupload ----------
@@ -1047,21 +1269,39 @@ def process_drama(drama_id, a, catalog_meta=None, index_label=""):
                 est["deleted"] = True
                 est["deleted_at"] = now_iso()
                 save_state()
-                print(f"    file lokal dihapus: {os.path.basename(mp4_path)}")
 
-    print(f"  Selesai {title}: {ok_count}/{len(wanted)} episode siap -> {folder}")
+    posted_count = sum(
+        1 for ep in wanted_eps
+        if ds["episodes"].get(str(ep["episodeNumber"]), {}).get("posted")
+    )
+    if a.no_video:
+        complete = True
+    elif a.no_upload:
+        complete = all(
+            ds["episodes"].get(str(ep["episodeNumber"]), {}).get("downloaded")
+            or ds["episodes"].get(str(ep["episodeNumber"]), {}).get("posted")
+            for ep in wanted_eps
+        )
+    else:
+        complete = bool(wanted_eps) and posted_count == total_ui
+
+    if complete and len(wanted_eps) == len(eps) and not a.no_upload and not a.no_video:
+        ds["completed"] = True
+
     result_info["coverFile"] = ds.get("cover_file")
     result = build_result(result_info, ds)
     write_legacy_state_files(folder, ds, result)
     update_all_dramas_index(result)
     save_state()
+    if UI is not None:
+        UI.finish_drama(drama_id, title, status="Selesai" if complete else "Gagal")
     return result
 
 
 # ===================== main =====================
 
 def main():
-    global OUT_DIR, STATE_PATH
+    global OUT_DIR, STATE_PATH, UI
     p = argparse.ArgumentParser(
         description="SwayDrama full pipeline: download, kompres, upload, dan hapus file otomatis.")
     p.add_argument("--drama", help="ID drama tertentu (pisahkan koma untuk beberapa)")
@@ -1120,6 +1360,9 @@ def main():
         ids = [str(d["id"]) for d in dramas]
 
     print(f"\nMulai memproses {len(ids)} judul drama...")
+    UI = Dashboard(enabled=True)
+    UI.load_completed_from_state(STATE.get("dramas", {}))
+
     failed_dramas = []
     for idx, did in enumerate(ids, 1):
         try:
@@ -1130,9 +1373,17 @@ def main():
                 index_label=f"{idx}/{len(ids)}",
             )
         except Exception as e:
-            print(f"\n  !! Gagal memproses drama {did}: {e}")
+            title = str(did)
+            if UI is not None and UI.drama and UI.drama["id"] == str(did):
+                title = UI.drama["title"]
+            if UI is not None:
+                UI.abort_current(did, title, str(e))
+            else:
+                print(f"Gagal memproses drama {did}: {e}")
             failed_dramas.append((did, str(e)))
 
+    if UI is not None:
+        UI.finalize()
     print(f"\n=== SELESAI: {len(ids) - len(failed_dramas)}/{len(ids)} judul berhasil diproses ===")
     if failed_dramas:
         print("Judul yang gagal (jalankan ulang script untuk melanjutkan):")
