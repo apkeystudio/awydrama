@@ -232,7 +232,8 @@ def process(folder, dry=False):
             save_json(state_path, st)
             print(f"  drama dibuat, uuid={st['drama_uuid']}")
 
-    # 3. Episode: video -> Cloudinary -> KlipX  (WAJIB urut 1,2,3,... tanpa lompat)
+    # 3. Episode: video -> Cloudinary -> KlipX
+    #    Episode yang gagal / belum ada / terlalu besar di-SKIP, lanjut ke nomor berikutnya.
     files = {int(m.group(1)): os.path.join(folder, f)
              for f in os.listdir(folder)
              if (m := re.fullmatch(r"EP(\d{3,})\.mp4", f))}   # .part (belum selesai) diabaikan
@@ -240,21 +241,20 @@ def process(folder, dry=False):
     n = 0
     while True:
         n += 1
+        if n > total:
+            print(f"  Selesai memproses {total} episode")
+            break
         key = str(n)
         e_st = st["episodes"].get(key, {})
         if e_st.get("posted"):
             continue
         path = files.get(n)
         if not path:
-            if n <= total:
-                print(f"  Ep {n}: EP{n:03d}.mp4 belum ada -> BERHENTI di sini agar urutan tidak bolong "
-                      f"({n - 1}/{total} episode terupload)")
-            else:
-                print(f"  Selesai: semua {total} episode terupload")
-            break
+            print(f"  Ep {n}: SKIP -> EP{n:03d}.mp4 belum ada")
+            continue
         if os.path.getsize(path) == 0:
-            print(f"  Ep {n}: file kosong -> BERHENTI")
-            break
+            print(f"  Ep {n}: SKIP -> file kosong")
+            continue
         if dry:
             print(f"  [dry] Ep {n}: upload {os.path.basename(path)}")
             continue
@@ -268,9 +268,13 @@ def process(folder, dry=False):
                 continue
             st["episodes"][key] = e_st
             save_json(state_path, st)
-        kx_req("POST", "/drama/episode", json={
-            "uuid_short_drama": st["drama_uuid"], "episode": n,
-            "type": "mp4", "url": e_st["video_url"]})
+        try:
+            kx_req("POST", "/drama/episode", json={
+                "uuid_short_drama": st["drama_uuid"], "episode": n,
+                "type": "mp4", "url": e_st["video_url"]})
+        except Exception as e:
+            print(f"  Ep {n}: SKIP (gagal post ke KlipX) -> {e}")
+            continue
         e_st["posted"] = True
         st["episodes"][key] = e_st
         save_json(state_path, st)
