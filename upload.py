@@ -46,10 +46,17 @@ def slugify(s):
     return s or "drama"
 
 
+class NonRetryableError(RuntimeError):
+    """Error yang tidak akan berhasil walau di-retry (mis. file terlalu besar / 4xx)."""
+    pass
+
+
 def retry(fn, tries=3, wait=3):
     for i in range(tries):
         try:
             return fn()
+        except NonRetryableError:
+            raise
         except Exception as e:
             if i == tries - 1:
                 raise
@@ -58,9 +65,45 @@ def retry(fn, tries=3, wait=3):
 
 
 # ---------------- Cloudinary (video) ----------------
+_video_limit = None
+
+
+def cloudinary_video_limit():
+    """Batas ukuran video dari plan Cloudinary saat ini (byte). Default 100 MB."""
+    global _video_limit
+    if _video_limit is None:
+        _video_limit = 100 * 1024 * 1024
+        try:
+            r = requests.get(f"https://api.cloudinary.com/v1_1/{CLD['cloud_name']}/usage",
+                             auth=(CLD["api_key"], CLD["api_secret"]), timeout=30)
+            if r.ok:
+                _video_limit = int(r.json().get("media_limits", {}).get("video_max_size_bytes") or _video_limit)
+        except Exception:
+            pass
+    return _video_limit
+
+
+def _cloudinary_check(r):
+    if r.status_code >= 400:
+        try:
+            detail = r.json().get("error", {}).get("message") or r.text
+        except Exception:
+            detail = r.text
+        msg = f"Cloudinary HTTP {r.status_code}: {detail[:300]}"
+        if r.status_code != 429 and r.status_code < 500:
+            raise NonRetryableError(msg)
+        raise RuntimeError(msg)
+
+
 def cloudinary_upload_video(path, public_id, folder):
     url = f"https://api.cloudinary.com/v1_1/{CLD['cloud_name']}/video/upload"
     size = os.path.getsize(path)
+    limit = cloudinary_video_limit()
+    if size > limit:
+        raise NonRetryableError(
+            f"{os.path.basename(path)} terlalu besar untuk Cloudinary "
+            f"({size / 1048576:.1f} MB > batas {limit / 1048576:.1f} MB). "
+            f"Perkecil/transcode dulu atau upgrade plan Cloudinary.")
     ts = str(int(time.time()))
     params = {"folder": folder, "overwrite": "true", "public_id": public_id, "timestamp": ts}
     to_sign = "&".join(f"{k}={params[k]}" for k in sorted(params))
@@ -82,9 +125,9 @@ def cloudinary_upload_video(path, public_id, folder):
                                   headers={"X-Unique-Upload-Id": uid,
                                            "Content-Range": f"bytes {start}-{end}/{size}"},
                                   timeout=600)
-                r.raise_for_status()
+                _cloudinary_check(r)
                 start = end + 1
-    r.raise_for_status()
+    _cloudinary_check(r)
     return r.json()["secure_url"]
 
 
@@ -217,8 +260,12 @@ def process(folder, dry=False):
             continue
         if not e_st.get("video_url"):
             print(f"  Ep {n}: upload ke Cloudinary...")
-            e_st["video_url"] = retry(lambda: cloudinary_upload_video(
-                path, f"ep-{n:03d}", f"drama/{slug}"))
+            try:
+                e_st["video_url"] = retry(lambda: cloudinary_upload_video(
+                    path, f"ep-{n:03d}", f"drama/{slug}"))
+            except NonRetryableError as e:
+                print(f"  Ep {n}: SKIP (tidak bisa diupload) -> {e}")
+                continue
             st["episodes"][key] = e_st
             save_json(state_path, st)
         kx_req("POST", "/drama/episode", json={
